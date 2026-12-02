@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Corsia</title>
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%23fff'/%3E%3Cg transform='translate(4.8 4.8) scale(.8)'%3E%3Crect x='4' y='8' width='26' height='8' rx='4' fill='%238FD6DA'/%3E%3Crect x='4' y='32' width='26' height='8' rx='4' fill='%238FD6DA'/%3E%3Cpath d='M12 20h22l9 4-9 4H12a4 4 0 0 1 0-8z' fill='%230A9AA3'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+@font-face { font-family: "Geist"; src: url("/ui/geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+
+:root {
+  --bg: #fafafa; --surface: #ffffff; --fill: #f1f2f3; --fill-strong: #e6e8ea;
+  --text: #16181b; --muted: #5d636b; --faint: #737a83; --line: #e3e5e8;
+  --accent: #087a81; --accent-fill: rgba(10, 154, 163, .1); --accent-strong: #06656b;
+  --warn: #8a5100; --warn-fill: rgba(194, 120, 3, .1);
+  --bad: #b3232a; --bad-fill: rgba(192, 38, 45, .08);
+  --mark-lane: #8FD6DA; --mark-lit: #0A9AA3; --mark-packet: #ffffff;
+  --shadow: 0 6px 20px rgba(16, 24, 32, .12), 0 1px 3px rgba(16, 24, 32, .08);
+  --radius: 12px; --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --z-header: 10; --z-backdrop: 30; --z-modal: 31; --z-toast: 40;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0c0e; --surface: #131316; --fill: #18181c; --fill-strong: #222228;
+    --text: #ececef; --muted: #a0a3ab; --faint: #858993; --line: #26262c;
+    --accent: #2ec4cc; --accent-fill: rgba(46, 196, 204, .12); --accent-strong: #5fd6dc;
+    --warn: #e5a443; --warn-fill: rgba(229, 164, 67, .12);
+    --bad: #f0686d; --bad-fill: rgba(240, 104, 109, .12);
+    --mark-lane: #0F6A70; --mark-lit: #2EC4CC; --mark-packet: #7FE3E8;
+    --shadow: 0 8px 24px rgba(0, 0, 0, .5), 0 1px 3px rgba(0, 0, 0, .4);
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+/* Thin, quiet scrollbars in the page's own colours (the Linux defaults are wide, with arrows) */
+* { scrollbar-width: thin; scrollbar-color: var(--fill-strong) transparent; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--fill-strong); border-radius: 4px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--faint); background-clip: padding-box; }
+::-webkit-scrollbar-button { display: none; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.5 "Geist", ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .95em; }
+.num { font-variant-numeric: tabular-nums; }
+h1, h2, h3 { text-wrap: balance; margin: 0; font-weight: 600; }
+button, a.btn { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+
+/* Header: one 44 px strip, three zones */
+.bar {
+  position: sticky; top: 0; z-index: var(--z-header);
+  height: 44px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 16px;
+  padding: 0 16px; background: var(--bg);
+  transition: box-shadow 200ms var(--ease);
+}
+.bar.scrolled { box-shadow: 0 1px 0 var(--line); }
+.where { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--text); text-decoration: none; }
+.trail { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); }
+.trail .name { color: var(--text); font-weight: 600; }
+.trail .step { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36ch; }
+.mark { width: 22px; height: 22px; flex: none; }
+.mark .lane { fill: var(--mark-lane); } .mark .lit { fill: var(--mark-lit); } .mark .packet { fill: var(--mark-packet); }
+@media (hover: hover) and (pointer: fine) {
+  .mark .packet { transition: transform 600ms var(--ease); }
+  .where:hover .mark .packet { transform: translateX(14px); }
+}
+.cmd {
+  display: flex; align-items: center; gap: 10px; height: 30px; min-width: 300px; padding: 0 10px;
+  border: 0; border-radius: 8px; background: var(--fill); color: var(--muted); cursor: pointer;
+}
+.cmd:hover { background: var(--fill-strong); }
+.cmd kbd { margin-left: auto; font: 12px "Geist", sans-serif; color: var(--faint); background: var(--surface); padding: 1px 6px; border-radius: 5px; }
+.right { display: flex; align-items: center; justify-content: flex-end; gap: 12px; min-width: 0; }
+.status { display: flex; align-items: center; gap: 8px; color: var(--muted); white-space: nowrap; }
+.status .glyph { width: 14px; height: 14px; flex: none; }
+.status.live .glyph { color: var(--accent); }
+.status.busy .glyph { color: var(--warn); }
+.status.down .glyph { color: var(--bad); }
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px;
+  border: 0; border-radius: 999px; cursor: pointer; text-decoration: none; white-space: nowrap;
+  background: var(--fill-strong); color: var(--text); transition: transform 160ms ease-out, background-color 160ms var(--ease);
+}
+.btn:hover { background: var(--line); }
+.btn:active { transform: scale(0.97); }
+.btn.primary { background: var(--accent); color: #fff; }
+@media (prefers-color-scheme: dark) { .btn.primary { color: #062b2e; } }
+.btn.primary:hover { background: var(--accent-strong); }
+.btn[disabled], .btn[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+.btn svg { width: 14px; height: 14px; }
+.loadline { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; overflow: hidden; opacity: 0; transition: opacity 200ms var(--ease); }
+.loadline.on { opacity: 1; }
+.loadline::after { content: ""; position: absolute; inset: 0; width: 30%; background: var(--accent); animation: sweep 1.4s var(--ease) infinite; }
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
+/* Content */
+main { max-width: 1240px; margin: 0 auto; padding: 16px 16px 48px; }
+#notice { position: sticky; top: 44px; z-index: 9; }
+.notice { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: var(--radius); background: var(--fill); margin-bottom: 16px; }
+.notice svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
+.notice.warn { background: var(--warn-fill); } .notice.warn svg { color: var(--warn); }
+.notice.bad { background: var(--bad-fill); } .notice.bad svg { color: var(--bad); }
+.notice.ok { background: var(--accent-fill); } .notice.ok svg { color: var(--accent); }
+.notice .act { margin-left: auto; }
+.grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+.panel { background: var(--surface); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }
+@media (prefers-color-scheme: dark) { .panel { background: var(--fill); } }
+.span7 { grid-column: span 7; } .span5 { grid-column: span 5; }
+@media (max-width: 1023px) { .span7, .span5 { grid-column: span 12; } }
+.panel-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.panel-head h2 { font-size: 15px; }
+.panel-head .sub { color: var(--muted); font-size: 13px; }
+.panel-head .end { margin-left: auto; }
+
+.model-name { font-size: 20px; font-weight: 600; line-height: 1.3; word-break: break-word; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 20px; margin-top: 16px; }
+.fact .k { color: var(--muted); font-size: 12.5px; }
+.fact .v { font-size: 15px; margin-top: 2px; }
+.meter { height: 6px; border-radius: 3px; background: var(--fill-strong); overflow: hidden; margin-top: 6px; }
+.meter > i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: transform 400ms var(--ease); transform-origin: left; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12.5px; background: var(--fill); color: var(--muted); }
+.pill.live { background: var(--accent-fill); color: var(--accent); }
+.pill.busy { background: var(--warn-fill); color: var(--warn); }
+.pill.down { background: var(--bad-fill); color: var(--bad); }
+.pill svg { width: 12px; height: 12px; }
+
+.speed { display: flex; gap: 28px; align-items: flex-end; flex-wrap: wrap; }
+.big { font-size: 40px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; }
+.big.small-big { font-size: 24px; }
+.big small { font-size: 14px; font-weight: 500; color: var(--muted); margin-left: 6px; letter-spacing: 0; }
+.big .none { font-size: 15px; font-weight: 500; color: var(--faint); letter-spacing: 0; }
+.speed .label { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+.spark { width: 100%; height: 56px; margin-top: 16px; display: block; }
+.spark .base { stroke: var(--line); }
+.spark .line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.spark .area { fill: var(--accent-fill); }
+.meta { color: var(--muted); font-size: 12.5px; }
+
+.live-text { font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; color: var(--text); background: var(--fill); border-radius: 8px; padding: 12px 14px; }
+@media (prefers-color-scheme: dark) { .live-text { background: var(--bg); } }
+.live-text .think { color: var(--faint); }
+.live-text .ask { color: var(--muted); }
+
+.list { list-style: none; margin: 0; padding: 0; }
+.list > li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.list > li:first-child { border-top: 0; padding-top: 2px; }
+.list .grow { flex: 1; min-width: 0; }
+.list .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.drive-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px 70px; gap: 12px; align-items: center; padding: 8px 0; }
+.drive-row .spark { height: 28px; margin: 0; }
+
+.now { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; background: var(--accent-fill); margin-bottom: 12px; }
+.now.quiet { background: var(--warn-fill); }
+.now .what { flex: 1; min-width: 0; }
+.now .meter { width: 100px; margin: 0; flex: none; }
+.notes { list-style: none; margin: 0; padding: 0; max-height: 340px; overflow-y: auto; overflow-x: hidden; }
+.notes li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; padding: 6px 0; font-size: 13px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.notes li:first-child { border-top: 0; }
+.notes .t { color: var(--faint); }
+
+.empty { text-align: center; padding: 18px 10px; color: var(--muted); }
+.empty svg { width: 120px; height: 72px; display: block; margin: 0 auto 10px; }
+.empty .h { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+.art .road { fill: var(--fill-strong); }
+.art .lane { fill: var(--mark-lane); }
+.art .lit { fill: var(--mark-lit); }
+@media (prefers-reduced-motion: no-preference) { .art .drift { animation: drift 4s ease-in-out infinite alternate; } }
+@keyframes drift { from { transform: translateX(-6px); } to { transform: translateX(6px); } }
+
+/* Settings */
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px 32px; }
+.setting .k { font-weight: 600; }
+.setting .help { color: var(--muted); font-size: 12.5px; margin: 2px 0 10px; }
+.setting .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 999px; background: var(--fill-strong); }
+.seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 999px; cursor: pointer; transition: background-color 160ms var(--ease), color 160ms var(--ease); }
+.seg button:hover { color: var(--text); }
+.seg button[aria-checked="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+@media (prefers-color-scheme: dark) { .seg button[aria-checked="true"] { background: var(--line); } }
+.switch { position: relative; width: 38px; height: 22px; border: 0; border-radius: 999px; background: var(--fill-strong); cursor: pointer; flex: none; transition: background-color 200ms var(--ease); }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform 200ms var(--ease); }
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(16px); }
+.switch-row { display: flex; align-items: center; gap: 12px; }
+.num-input { width: 70px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; padding: 4px 2px; text-align: right; font-variant-numeric: tabular-nums; }
+.num-input:focus { outline: none; border-bottom-color: var(--accent); }
+.settings-foot { display: flex; align-items: center; gap: 12px; margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.settings-foot .msg { color: var(--muted); font-size: 13px; flex: 1; min-width: 200px; }
+.settings-foot .msg.bad { color: var(--bad); }
+.span12 { grid-column: span 12; }
+.skeleton { display: inline-block; background: var(--fill-strong); border-radius: 6px; color: transparent !important; }
+
+/* Dialog and palette */
+.backdrop { position: fixed; inset: 0; background: rgba(8, 10, 12, .4); z-index: var(--z-backdrop); }
+.modal {
+  position: fixed; left: 50%; top: 22vh; transform: translateX(-50%); z-index: var(--z-modal);
+  width: min(460px, calc(100vw - 32px)); background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); padding: 20px;
+}
+@media (prefers-color-scheme: dark) { .modal { background: var(--fill-strong); } }
+@media (prefers-reduced-motion: no-preference) { .modal.dialog { animation: rise 200ms var(--ease); } }
+@keyframes rise { from { opacity: 0; transform: translate(-50%, 12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+.modal h3 { font-size: 16px; margin-bottom: 6px; }
+.modal p { color: var(--muted); margin: 0 0 18px; }
+.modal .actions { display: flex; justify-content: flex-end; gap: 8px; }
+.palette { padding: 0; overflow: hidden; top: 14vh; width: min(560px, calc(100vw - 32px)); }
+.palette input { width: 100%; height: 48px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-size: 15px; padding: 0 16px; outline: none; }
+.palette input::placeholder { color: var(--faint); }
+.palette ul { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow: auto; }
+.palette li { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; cursor: pointer; }
+.palette li .meta { margin-left: auto; color: var(--faint); }
+.palette li[aria-selected="true"] { background: var(--accent-fill); }
+.palette .none { color: var(--muted); padding: 14px 10px; cursor: default; }
+
+.toast { position: fixed; right: 16px; bottom: 16px; z-index: var(--z-toast); display: flex; gap: 10px; align-items: center; background: var(--surface); box-shadow: var(--shadow); border-radius: 12px; padding: 10px 14px; max-width: calc(100vw - 32px); }
+@media (prefers-color-scheme: dark) { .toast { background: var(--fill-strong); } }
+.toast svg { width: 16px; height: 16px; color: var(--accent); flex: none; }
+
+/* The header collapses in a fixed order as the window narrows */
+@media (max-width: 1080px) { .trail .step { max-width: 22ch; } }
+@media (max-width: 900px) { .cmd { min-width: 0; width: 34px; padding: 0; justify-content: center; } .cmd .cmd-text, .cmd kbd { display: none; } }
+@media (max-width: 640px) {
+  .bar { grid-template-columns: minmax(0, 1fr) auto auto; gap: 10px; }
+  .trail .sep, .trail .name { display: none; }
+  .status .word { display: none; }
+  .btn.primary .btn-text { display: none; }
+  .btn.primary { padding: 0 9px; }
+  .big { font-size: 32px; }
+  .drive-row { grid-template-columns: minmax(0, 1fr) 70px; }
+  .drive-row .spark { display: none; }
+  .panel { padding: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<header class="bar" id="bar">
+  <a class="where" href="/" aria-label="Corsia, this machine">
+    <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><rect class="lane" x="4" y="8" width="26" height="8" rx="4"/><rect class="lane" x="4" y="32" width="26" height="8" rx="4"/><path class="lit" d="M12 20h22l9 4-9 4H12a4 4 0 0 1 0-8z"/><circle class="packet" cx="16" cy="24" r="2"/></svg>
+    <span class="trail"><span class="name">Corsia</span><span class="sep" aria-hidden="true">›</span><span class="step" id="trail-model">This machine</span></span>
+  </a>
+  <button class="cmd" id="cmd" type="button" aria-label="Search or run a command (Ctrl K)">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <span class="cmd-text">Search or run a command</span><kbd id="kbd">Ctrl K</kbd>
+  </button>
+  <div class="right">
+    <div class="status" id="status" role="status" aria-live="polite">
+      <svg class="glyph" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4" fill="currentColor"/></svg>
+      <span class="word" id="status-word">Connecting…</span>
+    </div>
+    <a class="btn primary" id="chat" href="#" target="_blank" rel="noopener" aria-disabled="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>
+      <span class="btn-text">Open chat</span>
+    </a>
+  </div>
+  <div class="loadline" id="loadline"></div>
+</header>
+
+<main>
+  <div id="notice"></div>
+  <div class="grid">
+    <section class="panel span7" aria-labelledby="h-now">
+      <div class="panel-head"><h2 id="h-now">Running now</h2><span class="end pill" id="state-pill">Connecting…</span></div>
+      <div class="model-name" id="model-name"><span class="skeleton">Loading the model name</span></div>
+      <div class="facts">
+        <div class="fact"><div class="k">Size</div><div class="v num" id="f-size">…</div></div>
+        <div class="fact"><div class="k">Memory free</div><div class="v num" id="f-mem">…</div><div class="meter" aria-hidden="true"><i id="f-mem-bar" style="transform: scaleX(0)"></i></div></div>
+        <div class="fact"><div class="k">Up for</div><div class="v num" id="f-up">…</div></div>
+        <div class="fact"><div class="k">VS Code endpoint</div><div class="v mono" id="f-endpoint">…</div></div>
+      </div>
+    </section>
+
+    <section class="panel span5" aria-labelledby="h-speed">
+      <div class="panel-head"><h2 id="h-speed">Speed</h2><span class="sub">last request</span></div>
+      <div class="speed">
+        <div><div class="big num" id="s-write">…</div><div class="label">Writing</div></div>
+        <div><div class="big small-big num" id="s-read">…</div><div class="label">Reading the prompt</div></div>
+      </div>
+      <svg class="spark" id="s-spark" viewBox="0 0 300 56" preserveAspectRatio="none" aria-label="Writing speed of recent requests" role="img"></svg>
+      <div class="meta" id="s-meta" style="margin-top:8px"></div>
+    </section>
+
+    <section class="panel span7" aria-labelledby="h-live">
+      <div class="panel-head"><h2 id="h-live">What the model is writing</h2><span class="end sub" id="live-state"></span></div>
+      <div id="live-body"></div>
+    </section>
+
+    <section class="panel span5" aria-labelledby="h-activity">
+      <div class="panel-head"><h2 id="h-activity">Activity</h2><span class="sub">what is being done on this machine</span></div>
+      <div id="now-line"></div>
+      <ul class="notes" id="notes"></ul>
+    </section>
+
+    <section class="panel span7" aria-labelledby="h-models">
+      <div class="panel-head"><h2 id="h-models">Models</h2><span class="sub" id="models-dir"></span></div>
+      <ul class="list" id="models"></ul>
+    </section>
+
+    <section class="panel span5" aria-labelledby="h-drives">
+      <div class="panel-head"><h2 id="h-drives">Drives</h2><span class="sub">reads for experts not in memory</span></div>
+      <div id="drives"></div>
+    </section>
+    <section class="panel span12" id="settings-panel" aria-labelledby="h-settings">
+      <div class="panel-head"><h2 id="h-settings">Settings</h2><span class="sub">used by every start: the page, <span class="mono">corsia start</span> and start at login</span></div>
+      <div id="settings"><span class="skeleton" style="width:50%">loading settings</span></div>
+    </section>
+  </div>
+</main>
+
+<div id="layer"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const gib = (b) => (b / 1073741824).toFixed(b >= 10 * 1073741824 ? 0 : 1) + " GiB";
+// Readable model names: "gpt-oss 20B", not the whole file name. The same
+// rules as the VS Code picker (clients/vscode/names.js) and Zazu; keep the
+// three in step. The file name stays in tooltips.
+// Who published the file, not what the model is.
+const UPLOADERS = /^(huihui-ai|huihui|unsloth|bartowski|lmstudio-community|mradermacher|thebloke|second-state|ggml-org|qwen|google|openai)[_-](?=.)/i;
+// Words that describe packaging or training detail, not the model.
+const NOISE = new Set(["instruct", "it", "chat", "qat", "unquantized", "i1", "ud", "gguf", "imatrix", "cpu", "hf", "base", "abliterated", "uncensored", "k", "m", "s", "l", "xl", "xs", "xxs"]);
+const QUANT = /(?:^|[-_.])((?:I?Q\d(?:_[A-Z0-9]+)*)|BF16|F16|F32|FP16|FP8|MXFP4)(?=$|[-_.])/gi;
+
+function shortQuant(q) {
+  if (!q) return "";
+  const u = q.toUpperCase();
+  if (/^(BF16|F16|FP16)$/.test(u)) return "16-bit";
+  if (u === "F32") return "32-bit";
+  if (u === "FP8") return "8-bit";
+  if (u === "MXFP4") return "MXFP4";
+  const m = /^(I?Q\d)/.exec(u);
+  return m ? m[1] : u;
+}
+
+function modelNameParts(file) {
+  let s = (file || "").replace(/\.gguf$/i, "").replace(/-cpu$/i, "");
+  const uncensored = /abliterated|uncensored/i.test(s);
+  for (let i = 0; i < 2; i++) s = s.replace(UPLOADERS, "");
+  let quant = "";
+  for (const m of s.matchAll(QUANT)) quant = m[1];
+  s = s.replace(QUANT, "-");
+  const tokens = s.split(/[-_]|\.(?=[A-Za-z])/).filter(Boolean);
+  const words = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const lower = t.toLowerCase();
+    // Packaging words, and active-parameter counts ("A3B").
+    if (NOISE.has(lower) || /^A\d+(\.\d+)?B$/i.test(t)) continue;
+    if (lower === "gpt" && (tokens[i + 1] || "").toLowerCase() === "oss") {
+      words.push("gpt-oss");
+      i++;
+    } else if (/^\d+(\.\d+)?[bm]$/i.test(t)) words.push(t.slice(0, -1) + t.slice(-1).toUpperCase());
+    else if (/^[a-z]/.test(t) && !/\d/.test(t.slice(1, 2))) words.push(t[0].toUpperCase() + t.slice(1));
+    else words.push(t);
+  }
+  return { base: words.join(" ") || (file || "").replace(/\.gguf$/i, ""), quant: shortQuant(quant), uncensored };
+}
+
+function friendlyModelName(file) {
+  return modelNameParts(file).base;
+}
+
+// The plain name where it is unique, and just enough extra (how it is
+// stored, then "uncensored") where two models would otherwise read the same.
+function friendlyModelNames(files) {
+  const parts = new Map(files.map((f) => [f, modelNameParts(f)]));
+  const out = new Map();
+  const groups = new Map();
+  for (const [f, p] of parts) groups.set(p.base, [...(groups.get(p.base) || []), f]);
+  for (const [base, group] of groups) {
+    if (group.length === 1) {
+      out.set(group[0], base);
+      continue;
+    }
+    const byQuant = new Map();
+    for (const f of group) byQuant.set(parts.get(f).quant, (byQuant.get(parts.get(f).quant) || 0) + 1);
+    for (const f of group) {
+      const p = parts.get(f);
+      const extra = [p.quant];
+      if (byQuant.get(p.quant) > 1 && p.uncensored) extra.push("uncensored");
+      out.set(f, [base, extra.filter(Boolean).join(" ")].filter(Boolean).join(" · "));
+    }
+  }
+  return out;
+}
+
+// A model as people read it, told apart from the other models in the folder
+// where two would read the same. Takes a file name or a status model name.
+const short = (n) => {
+  const f = String(n || "").replace(/-cpu\.gguf$/i, ".gguf");
+  const list = S.models && S.models.models;
+  if (list && list.length) {
+    const hit = friendlyModelNames(list.map((x) => x.name)).get(f);
+    if (hit) return hit;
+  }
+  return friendlyModelName(f);
+};
+const ICON = {
+  ok: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3.5 8.5 3 3 6-7"/></svg>',
+  warn: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 2.5 14.5 13.5h-13z"/><path d="M8 6.5v3M8 11.5v.01"/></svg>',
+  bad: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v3.5M8 11v.01"/></svg>',
+};
+const ROAD = '<svg class="art" viewBox="0 0 120 72" aria-hidden="true"><rect class="road" x="6" y="14" width="108" height="10" rx="5"/><rect class="road" x="6" y="48" width="108" height="10" rx="5"/><g class="drift"><rect class="lane" x="20" y="31" width="44" height="10" rx="5"/><path class="lit" d="M52 31h26l12 5-12 5H52a5 5 0 0 1 0-10z"/></g></svg>';
+
+const S = {
+  status: null, progress: null, models: null, switching: null, switchStart: 0, switchError: null, modelStatus: null, modelStatusDismissed: 0,
+  connected: false, speeds: [], lastReq: null, live: { id: 0, ask: "", think: "", text: "", end: "" }, drives: {},
+};
+if (/Mac/.test(navigator.platform || "")) $("kbd").textContent = "⌘K";
+addEventListener("scroll", () => $("bar").classList.toggle("scrolled", scrollY > 2), { passive: true });
+
+function setStatus(kind, word) { $("status").className = "status " + kind; $("status-word").textContent = word; }
+
+function renderHeader() {
+  const st = S.status;
+  const busy = !!S.switching || (S.progress && S.progress.pct != null && S.progress.pct < 100);
+  $("loadline").classList.toggle("on", busy);
+  if (S.switching) setStatus("busy", "Switching…");
+  else if (!S.connected) setStatus("down", "Offline");
+  else if (S.lastReq && Date.now() - S.lastReq.at < 20000) setStatus("live", S.lastReq.write.toFixed(1) + " tok/s");
+  else setStatus("live", "Ready");
+  $("trail-model").textContent = st ? short(st.model.name) : "This machine";
+  document.title = st ? `${short(st.model.name)} · Corsia` : "Corsia";
+  const chat = $("chat"), m = S.models;
+  if (m && m.chat_port && S.connected && !S.switching) {
+    chat.href = `${location.protocol}//${location.hostname}:${m.chat_port}/`;
+    chat.removeAttribute("aria-disabled");
+    chat.title = "llama.cpp's chat with the running model, in a new tab";
+  } else {
+    chat.href = "#";
+    chat.setAttribute("aria-disabled", "true");
+    chat.title = S.switching ? "Available once the model has loaded" : "Start a model with Corsia to chat with it";
+  }
+}
+
+function renderNotice() {
+  const n = $("notice");
+  const ms = S.modelStatus;
+  const msAge = ms && ms.updated ? Math.round(Date.now() / 1000) - ms.updated : 1e9;
+  if (ms && ms.state === "optimizing" && S.connected) {
+    n.innerHTML = `<div class="notice warn">${ICON.warn}<div><b>Optimizing ${esc(short(ms.model || "the model"))}</b><br>${ms.details ? `Applying saved optimizations (${esc(ms.details)})` : esc(ms.text || "")} <span class="num">${Math.max(0, msAge)} s</span></div></div>`;
+  } else if (S.switching) {
+    const secs = Math.round((Date.now() - S.switchStart) / 1000);
+    n.innerHTML = S.restarting ? `<div class="notice warn">${ICON.warn}<div><b>Restarting Corsia</b><br>${esc(short(S.switching))} is starting again with the saved settings (about a minute). This page reconnects on its own. <span class="num">${secs} s</span></div></div>` : `<div class="notice warn">${ICON.warn}<div><b>Switching to ${esc(short(S.switching))}</b><br>The previous model has stopped and this one is loading: about a minute, longer for a model that streams from the drive. This page reconnects on its own. <span class="num">${secs} s</span></div></div>`;
+  } else if (ms && ms.state === "ready" && S.connected && msAge < 300 && S.modelStatusDismissed !== ms.updated) {
+    n.innerHTML = `<div class="notice ok">${ICON.ok}<div><b>${esc(ms.text || "Ready")}</b></div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
+    $("dismiss").onclick = () => { S.modelStatusDismissed = ms.updated; renderNotice(); };
+  } else if (ms && ms.state === "failed" && S.connected && S.modelStatusDismissed !== ms.updated) {
+    n.innerHTML = `<div class="notice bad">${ICON.bad}<div><b>The model did not become ready</b><br>${esc(ms.text || "")}</div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
+    $("dismiss").onclick = () => { S.modelStatusDismissed = ms.updated; renderNotice(); };
+  } else if (S.switchError) {
+    n.innerHTML = `<div class="notice bad">${ICON.bad}<div><b>The switch did not happen</b><br>${esc(S.switchError)}</div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
+    $("dismiss").onclick = () => { S.switchError = null; renderNotice(); };
+  } else if (!S.connected) {
+    n.innerHTML = `<div class="notice bad">${ICON.bad}<div><b>Corsia is not answering on this machine</b><br>This page tries again every few seconds. If nothing is running, start a model with <span class="mono">local-agent.sh start</span>.</div></div>`;
+  } else n.innerHTML = "";
+}
+
+function fmtUp(s) { s = Math.round(s); return s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h"; }
+
+function renderNow() {
+  const st = S.status, pill = $("state-pill");
+  if (S.switching) { pill.className = "end pill busy"; pill.textContent = "Loading"; }
+  else if (!S.connected) { pill.className = "end pill down"; pill.textContent = "Offline"; }
+  else { pill.className = "end pill live"; pill.innerHTML = ICON.ok + "Running"; }
+  if (!st) return;
+  $("model-name").textContent = short(st.model.name);
+  $("model-name").title = st.model.name.replace(/-cpu\.gguf$/i, ".gguf");
+  $("f-size").textContent = gib(st.model.bytes);
+  const mc = st.machine;
+  if (mc && mc.mem_total_mib) {
+    $("f-mem").textContent = `${(mc.mem_avail_mib / 1024).toFixed(1)} of ${(mc.mem_total_mib / 1024).toFixed(0)} GiB`;
+    $("f-mem-bar").style.transform = `scaleX(${Math.min(1, mc.mem_avail_mib / mc.mem_total_mib)})`;
+  }
+  $("f-up").textContent = fmtUp(st.uptime_s);
+  const ap = S.models && S.models.agent_port;
+  $("f-endpoint").textContent = ap ? `${location.hostname}:${ap}/v1` : "not started";
+}
+
+function spark(svg, values, top) {
+  const w = 300, h = 56;
+  if (!values.length) { svg.innerHTML = `<line class="base" x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}"/>`; return; }
+  const max = top || Math.max(...values) * 1.15 || 1;
+  const step = values.length > 1 ? w / (values.length - 1) : 0;
+  const pts = values.map((v, i) => [values.length > 1 ? i * step : w, h - 3 - (v / max) * (h - 8)]);
+  if (pts.length === 1) { svg.innerHTML = `<line class="base" x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}"/><circle cx="${w - 4}" cy="${pts[0][1].toFixed(1)}" r="3" fill="var(--accent)" vector-effect="non-scaling-stroke"/>`; return; }
+  const line = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
+  svg.innerHTML = `<line class="base" x1="0" y1="${h - 1}" x2="${w}" y2="${h - 1}"/><path class="area" d="${line} L${pts[pts.length - 1][0]} ${h} L${pts[0][0]} ${h} Z"/><path class="line" d="${line}"/>`;
+}
+
+function renderSpeed() {
+  const r = S.lastReq;
+  if (r) {
+    $("s-write").innerHTML = `${r.write.toFixed(1)}<small>tok/s</small>`;
+    $("s-read").innerHTML = r.read ? `${r.read.toFixed(0)}<small>tok/s</small>` : `<span class="none">all reused</span>`;
+    $("s-meta").textContent = `${r.tokens} tokens written · ${r.prompt} new and ${r.reused} reused prompt tokens · ${S.speeds.length} recent request${S.speeds.length === 1 ? "" : "s"}`;
+    $("s-read").parentElement.hidden = false;
+  } else {
+    $("s-write").innerHTML = `<span class="none">No requests yet</span>`;
+    $("s-read").parentElement.hidden = true;
+    $("s-meta").textContent = "Requests from VS Code and the chat show here as they finish.";
+  }
+  spark($("s-spark"), S.speeds.slice(-40));
+}
+
+function renderLive() {
+  const L = S.live, body = $("live-body");
+  if (!L.text && !L.think && !L.ask) {
+    body.innerHTML = `<div class="empty">${ROAD}<div class="h">Nothing being written right now</div>Ask something in VS Code or the chat, and the model's answer appears here as it writes.</div>`;
+    $("live-state").textContent = "";
+    return;
+  }
+  const old = $("live-text");
+  const atBottom = !old || old.scrollTop + old.clientHeight >= old.scrollHeight - 8;
+  body.innerHTML = `<div class="live-text" id="live-text">${L.ask ? `<span class="ask">${esc(L.ask)}</span>\n\n` : ""}${L.think ? `<span class="think">${esc(L.think)}</span>\n` : ""}${esc(L.text)}</div>${L.end ? `<div class="meta" style="margin-top:8px">${esc(L.end)}</div>` : ""}`;
+  const t = $("live-text");
+  if (atBottom) t.scrollTop = t.scrollHeight;
+  $("live-state").textContent = L.end ? "finished" : "writing…";
+}
+
+function renderActivity() {
+  const st = S.status, p = S.progress, nl = $("now-line");
+  if (p && p.text) {
+    const quiet = p.age_s >= 120;
+    nl.innerHTML = `<div class="now ${quiet ? "quiet" : ""}"><div class="what"><b>Now</b> ${esc(p.text)}${quiet ? ` <span style="color:var(--warn)">· quiet for ${Math.floor(p.age_s / 60)} min</span>` : ""}</div>${p.pct != null ? `<div class="meter" aria-hidden="true"><i style="transform: scaleX(${p.pct / 100})"></i></div><span class="num">${Math.round(p.pct)}%</span>` : ""}</div>`;
+  } else nl.innerHTML = "";
+  const notes = (st && st.notes) || [], ul = $("notes");
+  if (!st) { ul.innerHTML = `<li style="display:block"><span class="skeleton" style="width:80%">loading notes</span></li>`; return; }
+  if (!notes.length) { ul.innerHTML = `<li style="display:block" class="empty">No notes yet. Scripts and whoever sets this machine up post what they are doing here.</li>`; return; }
+  ul.innerHTML = notes.slice().reverse().map((n) => {
+    const m = n.match(/^(\d\d:\d\d)\s+(.*)$/);
+    return `<li><span class="t num">${m ? m[1] : ""}</span><span>${esc(m ? m[2] : n)}</span></li>`;
+  }).join("");
+}
+
+function renderModels() {
+  const m = S.models, ul = $("models");
+  if (!m) { ul.innerHTML = `<li><span class="skeleton" style="width:60%">loading models</span></li>`; return; }
+  $("models-dir").textContent = "from " + m.dir;
+  if (!m.models.length) {
+    ul.innerHTML = `<li style="display:block"><div class="empty">${ROAD}<div class="h">No models in ${esc(m.dir)}</div>Copy .gguf files into that folder and they appear here, ready to run.</div></li>`;
+    return;
+  }
+  ul.innerHTML = m.models.map((x) => {
+    const running = x.name === m.serving && S.connected && !S.switching;
+    const loading = S.switching === x.name;
+    const fit = x.fits ? "fits in memory" : "streams experts from the drive";
+    const act = running ? `<span class="pill live">${ICON.ok}Running</span>`
+      : loading ? `<span class="pill busy">Loading…</span>`
+      : `<button class="btn" type="button" data-run="${esc(x.name)}" ${S.switching ? "disabled" : ""}>Run model</button>`;
+    return `<li><div class="grow"><div class="title" title="${esc(x.name)}">${esc(short(x.name))}</div><div class="meta"><span class="num">${gib(x.bytes)}</span> · ${fit}</div></div>${act}</li>`;
+  }).join("");
+  ul.querySelectorAll("[data-run]").forEach((b) => (b.onclick = () => confirmSwitch(b.dataset.run)));
+}
+
+function renderDrives() {
+  const st = S.status, el = $("drives");
+  if (!st) { el.innerHTML = `<span class="skeleton" style="width:70%">loading drives</span>`; return; }
+  const c = st.cache;
+  el.innerHTML = st.sources.map((s) => {
+    const hist = S.drives[s.drive] || [], now = hist.length ? hist[hist.length - 1] : 0;
+    return `<div class="drive-row"><div><div><span class="mono">${esc(s.drive)}</span> <span class="meta">${esc(s.role)}${s.online ? "" : ", offline"}</span></div><div class="meta">measured <span class="num">${s.mb_s.toFixed(0)} MB/s</span> · served <span class="num">${gib(s.bytes_served)}</span>${s.errors ? ` · <span style="color:var(--bad)">${s.errors} errors</span>` : ""}</div></div><svg class="spark" viewBox="0 0 300 56" preserveAspectRatio="none" aria-hidden="true" data-drive="${esc(s.drive)}"></svg><div class="num" style="text-align:right">${now.toFixed(0)} MB/s</div></div>`;
+  }).join("") + `<div class="meta" style="margin-top:8px">Block cache: ${c.hits + c.misses ? `<span class="num">${Math.round((c.hits / (c.hits + c.misses)) * 100)}%</span> of reads served from memory` : "no reads yet"}</div>`;
+  el.querySelectorAll("svg[data-drive]").forEach((svg) => { const h = S.drives[svg.dataset.drive] || []; spark(svg, h.slice(-60), Math.max(50, ...h)); });
+}
+
+// Settings: the saved file, edits held until Save, start at login applied at once
+const SET = {
+  CAP: { label: "Memory cap", help: "How much memory the model may use. Automatic gives it what it needs, or what is free less a reserve for your other programs." },
+  CTX: { label: "Context length", help: "How much text the model can keep in view. Coding assistants send long prompts; more context takes more memory." },
+  DRAFTS: { label: "Drafts", help: "Guesses the next words from what is already written. Automatic: off when the model fits in memory (the processor is the limit), on when it streams from the drive." },
+  THINK: { label: "Thinking", help: "Lets the model reason before it answers. Off answers far sooner; on can help with hard problems." },
+  THREADS: { label: "Threads", help: "Processor threads for the model. Automatic uses one per physical core, the fastest on every machine measured." },
+  TUNE: { label: "Tune new models", help: "On a model's first start, times each weight format on this processor and writes a faster copy when there is one." },
+};
+function loadSettings() {
+  return fetch("/api/settings", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((j) => {
+    if (!j) return;
+    S.settings = j;
+    if (!S.draft) S.draft = { ...j.saved };
+    renderSettings();
+  }).catch(() => {});
+}
+function seg(key, opts) {
+  const v = S.draft[key];
+  return `<div class="seg" role="radiogroup" aria-label="${esc(SET[key].label)}">${opts.map(([val, label]) => `<button type="button" role="radio" aria-checked="${v === val || (val === "fixed" && v !== "auto")}" data-key="${key}" data-val="${val}">${esc(label)}</button>`).join("")}</div>`;
+}
+function sw(key, on, label) { return `<button type="button" class="switch" role="switch" aria-checked="${on}" aria-label="${esc(label)}" data-switch="${key}"></button>`; }
+function renderSettings() {
+  const el = $("settings"), st = S.settings;
+  if (!st) return;
+  const d = S.draft, run = st.running || {};
+  const changed = Object.keys(st.saved).filter((k) => d[k] !== st.saved[k]);
+  const stale = Object.keys(run).filter((k) => st.saved[k] !== undefined && run[k] !== st.saved[k] && !(k === "DRAFTS" && st.saved[k] === "auto"));
+  const field = (key, control) => `<div class="setting"><div class="k" id="k-${key}">${esc(SET[key].label)}</div><div class="help">${esc(SET[key].help)}</div><div class="row">${control}</div></div>`;
+  el.innerHTML = `<div class="settings">
+    <div class="setting"><div class="k">Start at login</div><div class="help">Starts Corsia with the chosen model when you log in, so VS Code and the chat work right after a restart. Applies at once.</div><div class="switch-row">${sw("AUTOSTART", st.autostart, "Start at login")}<span>${st.autostart ? "On" : "Off"}</span></div></div>
+    ${field("CAP", seg("CAP", [["auto", "Automatic"], ["fixed", "Fixed"]]) + (d.CAP !== "auto" ? `<input class="num-input" type="number" inputmode="numeric" min="4" max="${st.mem_total_gib}" value="${esc(d.CAP)}" data-num="CAP" aria-labelledby="k-CAP"> <span class="meta">GiB of ${st.mem_total_gib}</span>` : ""))}
+    ${field("CTX", seg("CTX", [["8192", "8K"], ["16384", "16K"], ["32768", "32K"], ["65536", "64K"], ["131072", "128K"]]))}
+    ${field("DRAFTS", seg("DRAFTS", [["auto", "Automatic"], ["1", "On"], ["0", "Off"]]))}
+    ${field("THINK", `<div class="switch-row">${sw("THINK", d.THINK === "1", "Thinking")}<span>${d.THINK === "1" ? "On" : "Off"}</span></div>`)}
+    ${field("THREADS", seg("THREADS", [["auto", "Automatic"], ["fixed", "Fixed"]]) + (d.THREADS !== "auto" ? `<input class="num-input" type="number" inputmode="numeric" min="1" max="${st.cpus}" value="${esc(d.THREADS)}" data-num="THREADS" aria-labelledby="k-THREADS"> <span class="meta">of ${st.cpus}</span>` : ""))}
+    ${field("TUNE", `<div class="switch-row">${sw("TUNE", d.TUNE === "1", "Tune new models")}<span>${d.TUNE === "1" ? "On" : "Off"}</span></div>`)}
+  </div>
+  <div class="settings-foot">
+    <span class="msg ${S.settingsError ? "bad" : ""}" id="set-msg" role="status">${esc(S.settingsError || (changed.length ? `${changed.length} unsaved change${changed.length === 1 ? "" : "s"}` : stale.length ? "Saved. The running model was started with different settings: restart to use them." : "Saved settings are in use."))}</span>
+    ${stale.length && !changed.length ? `<button class="btn" type="button" id="set-restart">Restart Corsia</button>` : ""}
+    <button class="btn primary" type="button" id="set-save" ${changed.length ? "" : "disabled"}>Save settings</button>
+  </div>`;
+  el.querySelectorAll("[data-key]").forEach((b) => (b.onclick = () => {
+    const k = b.dataset.key, v = b.dataset.val;
+    d[k] = v === "fixed" ? (k === "CAP" ? String(Math.max(4, Math.floor(st.mem_total_gib * 0.8))) : String(Math.max(1, Math.floor(st.cpus / 2)))) : v;
+    S.settingsError = null; renderSettings();
+  }));
+  el.querySelectorAll("[data-num]").forEach((i) => (i.onchange = () => { d[i.dataset.num] = String(Math.round(+i.value || 0)); S.settingsError = null; renderSettings(); }));
+  el.querySelectorAll("[data-switch]").forEach((b) => (b.onclick = () => {
+    const k = b.dataset.switch;
+    if (k === "AUTOSTART") { saveSettings({ AUTOSTART: st.autostart ? "off" : "on" }); return; }
+    d[k] = d[k] === "1" ? "0" : "1"; S.settingsError = null; renderSettings();
+  }));
+  $("set-save").onclick = () => { const out = {}; changed.forEach((k) => (out[k] = d[k])); saveSettings(out); };
+  if ($("set-restart")) $("set-restart").onclick = confirmRestart;
+}
+async function saveSettings(values) {
+  try {
+    const r = await fetch("/api/settings", { method: "POST", headers: { "X-Corsia": "1", "Content-Type": "text/plain" }, body: Object.entries(values).map(([k, v]) => `${k}=${v}`).join("\n") });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { S.settingsError = j.error || `Corsia answered ${r.status}.`; renderSettings(); return; }
+    S.settings = j; S.draft = { ...j.saved }; S.settingsError = null;
+    toast(values.AUTOSTART ? (values.AUTOSTART === "on" ? "Corsia starts at login" : "Start at login is off") : "Settings saved");
+    renderSettings();
+  } catch { S.settingsError = "The settings did not reach Corsia. Check that it is running, then try again."; renderSettings(); }
+}
+function confirmRestart() {
+  const prev = document.activeElement;
+  $("layer").innerHTML = `<div class="backdrop" id="bd"></div><div class="modal dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-h" aria-describedby="dlg-p"><h3 id="dlg-h">Restart Corsia?</h3><p id="dlg-p">The model stops and starts again with the saved settings, so VS Code and the chat are without it for about a minute.</p><div class="actions"><button class="btn" type="button" id="dlg-no">Cancel</button><button class="btn primary" type="button" id="dlg-yes">Restart Corsia</button></div></div>`;
+  const close = () => { $("layer").innerHTML = ""; $("layer").onkeydown = null; prev && prev.focus && prev.focus(); };
+  $("bd").onclick = close; $("dlg-no").onclick = close;
+  $("dlg-yes").onclick = async () => {
+    close();
+    try {
+      const r = await fetch("/api/restart", { method: "POST", headers: { "X-Corsia": "1" }, body: "" });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); S.switchError = j.error || `Corsia answered ${r.status}.`; render(); return; }
+      S.switching = S.status ? S.status.model.name.replace("-cpu.gguf", ".gguf") : "the model"; S.switchStart = Date.now(); S.restarting = true; S.settings = null; S.draft = null;
+      render();
+    } catch { S.switchError = "The restart request did not reach Corsia."; render(); }
+  };
+  $("layer").onkeydown = (e) => { if (e.key === "Escape") close(); };
+  $("dlg-yes").focus();
+}
+
+function render() { renderHeader(); renderNotice(); renderNow(); renderSpeed(); renderLive(); renderActivity(); renderModels(); renderDrives(); }
+
+// Live data: the daemon's status every second, the endpoint's finished requests and live text
+function connect() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("status", (e) => {
+    const st = JSON.parse(e.data);
+    const changed = !S.status || S.status.model.name !== st.model.name || !S.connected;
+    S.status = st; S.progress = st.progress; S.modelStatus = st.model_status || null; S.connected = true;
+    for (const [d, r] of Object.entries(st.rate_mb_s || {})) { (S.drives[d] ||= []).push(r); if (S.drives[d].length > 120) S.drives[d].shift(); }
+    if (S.switching && st.model.name.replace("-cpu.gguf", ".gguf") === S.switching && (!S.restarting || st.uptime_s * 1000 < Date.now() - S.switchStart)) {
+      toast(S.restarting ? "Corsia restarted with the saved settings" : `${short(S.switching)} is running`);
+      S.switching = null; S.restarting = false; loadSettings();
+    }
+    if (changed) { loadModels(); if (!S.settings) loadSettings(); }
+    render();
+  });
+  es.onerror = () => { if (S.connected) { S.connected = false; render(); } };
+}
+
+function connectAgent() {
+  const take = (r) => {
+    if (!r.predicted_n || !r.predicted_ms) return;
+    const write = r.predicted_n / (r.predicted_ms / 1000);
+    S.speeds.push(write); if (S.speeds.length > 60) S.speeds.shift();
+    S.lastReq = { write, read: r.prompt_n && r.prompt_ms ? r.prompt_n / (r.prompt_ms / 1000) : 0, tokens: r.predicted_n, prompt: r.prompt_n, reused: r.cache_n, at: Date.now() };
+  };
+  const ev = new EventSource("/api/agent/events");
+  ev.addEventListener("status", (e) => { const s = JSON.parse(e.data); S.speeds = []; S.lastReq = null; (s.recent || []).forEach(take); if (S.lastReq) S.lastReq.at = 0; render(); });
+  ev.addEventListener("request", (e) => { take(JSON.parse(e.data)); render(); });
+  const lv = new EventSource("/api/agent/live");
+  lv.addEventListener("live", (e) => {
+    const v = JSON.parse(e.data), L = S.live;
+    if (v.kind === "start" || v.id !== L.id) Object.assign(L, { id: v.id, ask: "", think: "", text: "", end: "" });
+    if (v.kind === "ask") L.ask = v.text;
+    else if (v.kind === "think") L.think = (L.think + v.text).slice(-4000);
+    else if (v.kind === "text" || v.kind === "tool") L.text = (L.text + v.text).slice(-8000);
+    else if (v.kind === "end") L.end = v.text;
+    renderLive();
+  });
+}
+
+async function loadModels() {
+  try {
+    const r = await fetch("/api/models", { cache: "no-store" });
+    if (r.ok) { S.models = await r.json(); renderModels(); renderHeader(); renderNow(); }
+  } catch { /* the status stream reports the link */ }
+}
+
+// Switching models: confirm, then hand it to the daemon (the switch restarts it)
+function confirmSwitch(name) {
+  const prev = document.activeElement;
+  $("layer").innerHTML = `<div class="backdrop" id="bd"></div><div class="modal dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-h" aria-describedby="dlg-p"><h3 id="dlg-h">Switch to ${esc(short(name))}?</h3><p id="dlg-p">The running model stops, so VS Code and the chat are without a model for about a minute while this one loads.</p><div class="actions"><button class="btn" type="button" id="dlg-no">Cancel</button><button class="btn primary" type="button" id="dlg-yes">Switch model</button></div></div>`;
+  const close = () => { $("layer").innerHTML = ""; $("layer").onkeydown = null; prev && prev.focus && prev.focus(); };
+  $("bd").onclick = close; $("dlg-no").onclick = close;
+  $("dlg-yes").onclick = () => { close(); runModel(name); };
+  $("layer").onkeydown = (e) => { if (e.key === "Escape") close(); };
+  $("dlg-yes").focus();
+}
+
+async function runModel(name) {
+  S.switchError = null;
+  try {
+    const r = await fetch("/api/models/use", { method: "POST", headers: { "X-Corsia": "1", "Content-Type": "text/plain" }, body: name });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { S.switchError = j.error || `Corsia answered ${r.status}.`; render(); return; }
+    S.switching = name; S.switchStart = Date.now();
+    S.live = { id: 0, ask: "", think: "", text: "", end: "" };
+    render();
+  } catch {
+    S.switchError = "The request did not reach Corsia. Check that it is still running, then try again.";
+    render();
+  }
+}
+setInterval(() => {
+  if (!S.switching) return;
+  if (Date.now() - S.switchStart > 15 * 60 * 1000) { S.switchError = `${short(S.switching)} did not come up within 15 minutes. Its logs are in ~/.cache/corsia/local.`; S.switching = null; render(); }
+  else renderNotice();
+}, 1000);
+
+function toast(msg) {
+  const t = document.createElement("div");
+  t.className = "toast"; t.setAttribute("role", "status");
+  t.innerHTML = ICON.ok + `<span>${esc(msg)}</span>`;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 4000);
+}
+
+// Command palette: every model and action, Ctrl or ⌘ K, no open or close animation
+function actions() {
+  const out = [], m = S.models;
+  if (m && m.chat_port && S.connected && !S.switching) out.push({ label: "Open chat", meta: "new tab", run: () => window.open($("chat").href, "_blank", "noopener") });
+  if (m && m.agent_port) out.push({ label: "Copy the VS Code endpoint", meta: `${location.hostname}:${m.agent_port}/v1`, run: () => navigator.clipboard && navigator.clipboard.writeText(`http://${location.hostname}:${m.agent_port}/v1`).then(() => toast("Endpoint copied")) });
+  out.push({ label: "Open settings", meta: "", run: () => { $("settings-panel").scrollIntoView({ behavior: "smooth", block: "start" }); setTimeout(() => { const f = $("settings").querySelector("button"); f && f.focus(); }, 300); } });
+  if (S.connected && !S.switching) out.push({ label: "Restart Corsia", meta: "saved settings", run: confirmRestart });
+  (m ? m.models : []).forEach((x) => { if (x.name !== m.serving && !S.switching) out.push({ label: "Run " + short(x.name), meta: gib(x.bytes), run: () => confirmSwitch(x.name) }); });
+  return out;
+}
+function openPalette() {
+  const prev = document.activeElement;
+  $("layer").innerHTML = `<div class="backdrop" id="bd"></div><div class="modal palette" role="dialog" aria-modal="true" aria-label="Commands"><input id="pq" placeholder="Run a model, open the chat…" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="pl"><ul id="pl" role="listbox"></ul></div>`;
+  let sel = 0, list = [];
+  const draw = () => {
+    const q = $("pq").value.toLowerCase();
+    list = actions().filter((a) => a.label.toLowerCase().includes(q));
+    sel = Math.min(sel, Math.max(0, list.length - 1));
+    $("pl").innerHTML = list.length ? list.map((a, i) => `<li role="option" id="po${i}" aria-selected="${i === sel}" data-i="${i}">${esc(a.label)}<span class="meta">${esc(a.meta || "")}</span></li>`).join("") : `<li class="none">Nothing matches “${esc($("pq").value)}”.</li>`;
+    $("pq").setAttribute("aria-activedescendant", list.length ? "po" + sel : "");
+    $("pl").querySelectorAll("[data-i]").forEach((li) => (li.onclick = () => pick(+li.dataset.i)));
+  };
+  const close = () => { $("layer").innerHTML = ""; prev && prev.focus && prev.focus(); };
+  const pick = (i) => { const a = list[i]; close(); a && a.run(); };
+  $("bd").onclick = close;
+  $("pq").oninput = () => { sel = 0; draw(); };
+  $("pq").onkeydown = (e) => {
+    if (e.key === "ArrowDown") { sel = Math.min(sel + 1, list.length - 1); draw(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { sel = Math.max(sel - 1, 0); draw(); e.preventDefault(); }
+    else if (e.key === "Enter") pick(sel);
+    else if (e.key === "Escape") close();
+  };
+  draw(); $("pq").focus();
+}
+$("cmd").onclick = openPalette;
+addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if ($("layer").innerHTML) $("layer").innerHTML = ""; else openPalette(); }
+});
+$("chat").addEventListener("click", (e) => { if ($("chat").getAttribute("aria-disabled") === "true") e.preventDefault(); });
+
+render();
+connect();
+connectAgent();
+loadModels();
+loadSettings();
+</script>
+</body>
+</html>

@@ -5,31 +5,80 @@
 # reusable (stable prefix, slots, KV snapshots on disk). All three run as one systemd user
 # service under a memory cap, so the rest of the machine keeps its memory.
 #
-# Usage:  integrations/llama.cpp/local-agent.sh setup | start | stop | status | logs
+# Usage:  integrations/llama.cpp/local-agent.sh setup | install | models | use N | start | stop | restart | status | autostart on|off | logs
+#   install           puts `corsia` on the PATH and turns on start at login
+#   autostart on|off  start Corsia at login with the chosen model and saved settings
+#   restart           stop, then start (picks up changed settings)
+# Settings: ~/.config/corsia/settings.env (the management page edits it), the environment wins over it
+#   models            the models in ~/models, numbered, with their size and whether they fit in memory
+#   use N|NAME        switch to one of them (stops the one running); start uses it from then on
 #   setup             run once per machine and model: checks the processor, memory and drive,
 #                     builds what is missing, writes the copy of the model tuned to this CPU
 #                     (TUNE=0 skips it) and saves what it found in ~/.config/corsia/machine.env
-#   CAP=auto          memory for everything, in GiB (default: what the model needs, or what is
-#                     free less a reserve for the rest of the machine, whichever is smaller)
+#   CAP=auto          memory for everything, in GiB, or N% of total memory (default: what the
+#                     model needs, or what is free less a reserve for the rest of the machine,
+#                     whichever is smaller)
 #   MODEL=path.gguf   the model (default ~/models/gguf/Qwen3-30B-A3B-UD-Q2_K_XL.gguf, or its
 #                     -cpu.gguf copy from cpu-tune.sh when there is one)
 #   CTX=32768         context shared by the two slots (default 32768)
 #   PORT=7720         the endpoint: point the assistant at http://127.0.0.1:PORT/v1
-#   DRAFTS=1          free n-gram drafts (on: +28% on copy-heavy answers at 10 GiB, nothing lost
-#                     on fresh writing); 0 turns them off
+#   DRAFTS=auto       free n-gram drafts, chosen per model: on when the model streams experts from
+#                     the drive (+28% on copy-heavy answers at 10 GiB, nothing lost on fresh writing),
+#                     off when it fits in memory and the processor is the limit (a rejected draft is
+#                     wasted arithmetic: an agent task took 215 s with them, 159 s without); 1 or 0 forces it
 #   PROJECT_DRAFTS=0  1 also drafts from the project's files (corsia agent --corpus), experimental
+#   THREADS=N         compute threads (default: llama.cpp's own choice, one per physical core;
+#                     on a virtual machine try the number of real cores behind it)
 #   THINK=0           the model answers without thinking (a coding task: 118 s against 25+ minutes,
 #                     tests passing both ways); THINK=1 lets it think
 # Watch it with: corsia-watch --url 127.0.0.1:7715 --agent 127.0.0.1:PORT
+# Status: on every start it writes the model-switch status to
+# ~/.cache/corsia/model-status.json: "Optimizing <model>: applying saved
+# optimizations ..." while the model loads, then "Ready: <model> is ready to
+# receive instructions." once the endpoint answers and the optimizations have
+# had a minute or two to take effect. The management page shows that file live;
+# the watch window never reads it (switch notifications belong to the management
+# page, not the watch). The watch's own "Now ..." line still reads
+# ~/.cache/corsia/progress, which other jobs (tuning, prompt warming) use.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CORSIA="$(cd "$HERE/../.." && pwd)"
-CAP="${CAP:-auto}"
+# The models to choose from (`models`, `use`): ~/models, or ~/models/gguf when that is where they are
+# (~/models when it holds models, else ~/models/gguf)
+if [ -z "${MODELS_DIR:-}" ]; then
+  MODELS_DIR="$HOME/models"
+  if ! compgen -G "$MODELS_DIR/*.gguf" >/dev/null && [ -d "$HOME/models/gguf" ]; then MODELS_DIR="$HOME/models/gguf"; fi
+fi
+CHOSEN="$HOME/.config/corsia/model"
+# the model: MODEL=, else the last one picked with `use`, else the first 30B found
+if [ -z "${MODEL:-}" ] && [ -s "$CHOSEN" ] && [ -f "$(cat "$CHOSEN")" ]; then MODEL="$(cat "$CHOSEN")"; fi
 MODEL="${MODEL:-$HOME/models/gguf/Qwen3-30B-A3B-UD-Q2_K_XL.gguf}"
 BASE_MODEL="$MODEL"
 # a copy tuned to this CPU by cpu-tune.sh, when there is one, is used instead
 if [ -f "${MODEL%.gguf}-cpu.gguf" ]; then MODEL="${MODEL%.gguf}-cpu.gguf"; fi
+
+# Settings loader: explicit env vars > per-model (~/.config/corsia/models.d/<model>.env)
+# > global (~/.config/corsia/settings.env) > built-in defaults below.
+load_settings_file() {
+  local f="$1" k v
+  [ -f "$f" ] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in
+      CAP|CTX|DRAFTS|THINK|THREADS|TUNE|CORSIA_REPACK|CORSIA_COOL|CORSIA_HEAD_PREVIEW)
+        if [ -z "${!k:-}" ] && [ -n "$v" ]; then printf -v "$k" '%s' "$v"; fi
+        ;;
+    esac
+  done < <(grep -E '^[A-Z_]+=[A-Za-z0-9%]+$' "$f")
+}
+MODEL_KEY="$(basename "$BASE_MODEL" .gguf)"; MODEL_KEY="${MODEL_KEY%-cpu}"
+MODEL_SETTINGS="$HOME/.config/corsia/models.d/${MODEL_KEY}.env"
+SETTINGS="$HOME/.config/corsia/settings.env"
+load_settings_file "$MODEL_SETTINGS"
+load_settings_file "$SETTINGS"
+# In llama.cpp patch 0012, any non-empty CORSIA_REPACK enables repacking; treat 0 as off.
+[ "${CORSIA_REPACK:-}" != 0 ] || CORSIA_REPACK=""
+CAP="${CAP:-auto}"
 FORK="${FORK:-$HOME/.cache/corsia-build/llama.cpp}"
 PROFILE="$HOME/.config/corsia/machine.env"
 CTX="${CTX:-32768}"
@@ -41,15 +90,52 @@ CORSIA_BIN="${CORSIA_BIN:-$CORSIA/target/release/corsia}"
 LLAMA_SERVER="${LLAMA_SERVER:-$HOME/.cache/corsia-build/llama.cpp/build-noomp/bin/llama-server}"
 [ -x "$LLAMA_SERVER" ] || LLAMA_SERVER="$HOME/.cache/corsia-build/llama.cpp/build/bin/llama-server"
 STATE="$HOME/.cache/corsia/local"
-KV="$HOME/.cache/corsia/kv"
+# prefix snapshots, one folder per model file (a cache computed by one model is no use to another);
+# the prefixes themselves (system prompts and tools) are kept for every model in kv/prefixes
+KV="$HOME/.cache/corsia/kv/$(basename "$MODEL" .gguf)"
+# The job running now, as the watch window shows it: `corsia serve` reads
+# ~/.cache/corsia/progress and `corsia watch` shows it live as its "Now ..."
+# line (the management page shows it too). One line, optionally "NN% text"
+# for a bar; a line nobody touches for 15 minutes is dropped.
+PROGRESS="$HOME/.cache/corsia/progress"
+NOTES="$HOME/.cache/corsia/notes.log"
+# The model-switch status for the management page (see the header comment): a
+# file, not the daemon's memory, because a switch restarts the daemon.
+MODEL_STATUS="$HOME/.cache/corsia/model-status.json"
 MNT="$STATE/mnt"
 UNIT=corsia-local
-DRAFTS="${DRAFTS:-1}"
+DRAFTS="${DRAFTS:-auto}"
 PROJECT_DRAFTS="${PROJECT_DRAFTS:-0}"
 THINK="${THINK:-0}"
+THREADS="${THREADS:-}"
+[ "$THREADS" != auto ] || THREADS=""
+AUTOSTART_UNIT="$HOME/.config/systemd/user/corsia.service"
 CORPUS="$HOME/.cache/corsia/corpus/current.tok"
 
 die() { echo "local-agent: $*" >&2; exit 1; }
+
+# Write one status line for the watch window (and the management page) to the
+# progress file, and the same line as a dated note for the record. A status
+# write must never stop a model starting: callers guard these with || true.
+set_progress() { mkdir -p "$(dirname "$PROGRESS")"; printf '%s\n' "$1" > "$PROGRESS"; }
+add_note() {
+  mkdir -p "$(dirname "$NOTES")"
+  printf '%s  %s\n' "$(date +%H:%M)" "$1" >> "$NOTES"
+  tail -n 200 "$NOTES" > "$NOTES.tmp" && mv "$NOTES.tmp" "$NOTES"
+}
+
+# Write the model-switch status for the management page (atomic: tmp file +
+# move, so the daemon never reads a half-written file). $1 state
+# (optimizing|ready|failed), $2 model, $3 text, $4 details. JSON is written by
+# python3 so model names with quotes or backslashes stay valid JSON. A status
+# write must never stop a model starting: callers guard these with || true.
+set_model_status() {
+  local tmp
+  mkdir -p "$(dirname "$MODEL_STATUS")" || return 0
+  tmp="$MODEL_STATUS.tmp.$$"
+  STATE="$1" MODEL="$2" TEXT="$3" DETAILS="$4" OUT="$tmp" python3 -c "import json, os, time; json.dump({'state': os.environ['STATE'], 'model': os.environ['MODEL'], 'text': os.environ['TEXT'], 'details': os.environ['DETAILS'], 'updated': int(time.time())}, open(os.environ['OUT'], 'w')); open(os.environ['OUT'], 'a').write(chr(10))" \
+    && mv "$tmp" "$MODEL_STATUS"
+}
 
 status() {
   if ! systemctl --user is-active --quiet "$UNIT"; then
@@ -155,10 +241,187 @@ setup() {
   echo "4. Memory for the model"
   echo "   it needs about $(need_gib) GiB to sit in memory whole; a start now would get $(auto_cap) GiB"
   [ "$(auto_cap)" -ge "$(need_gib)" ] || echo "   less than it needs: the experts that do not fit stream from the drive (slower). Closing other programs before a start helps."
-  echo "Saved in $PROFILE. Start with: $0 start"
+  install_command | sed 's/^/   /'
+  echo "Saved in $PROFILE. Start with: corsia start"
+}
+
+# Every model is tuned to this processor once, without anyone running setup: after a start,
+# cpu-tune.sh times each format at the model's own shape and writes a -cpu.gguf copy when a
+# faster format holds at least the same precision; the next start uses that copy. It runs
+# at low priority beside the model and posts what it did to the notes. TUNE=0 turns it off.
+auto_tune() {
+  local base="$BASE_MODEL" name mark free_gib need
+  name="$(basename "$base")"
+  mark="$HOME/.config/corsia/tuned/$name"
+  [ "${TUNE:-1}" != 0 ] || return 0
+  [ ! -f "$mark" ] && [ ! -f "${base%.gguf}-cpu.gguf" ] || return 0
+  { [ -x "$FORK/build/bin/test-backend-ops" ] || [ -x "$FORK/build-noomp/bin/test-backend-ops" ]; } || return 0
+  free_gib="$(df --output=avail -B1G "$(dirname "$base")" | tail -1 | tr -d ' ')"
+  need=$(( ($(stat -c %s "$base") >> 30) * 14 / 10 + 2 ))
+  [ "$free_gib" -ge "$need" ] || return 0
+  mkdir -p "$(dirname "$mark")"
+  systemd-run --user --unit "corsia-tune-$(date +%s)" --collect --quiet -p Nice=15 -p IOSchedulingClass=idle \
+    --expand-environment=no env BASE="$base" NAME="$name" MARK="$mark" TUNER="$HERE/cpu-tune.sh" WORK="$(dirname "$FORK")" LOG="$STATE/tune.log" bash -c '
+      note() { echo "$(date +%H:%M)  $*" >> ~/.cache/corsia/notes.log; }
+      echo "tuning $NAME for this processor" > ~/.cache/corsia/progress
+      note "Tuning $NAME to this processor in the background (each format timed at its own shape)."
+      if "$TUNER" "$BASE" > "$LOG" 2>&1; then
+        if [ -f "${BASE%.gguf}-cpu.gguf" ]; then
+          note "Tuned copy of $NAME written: $(grep -E "^  [a-z_]+: [0-9]+ tensors" "$LOG" | head -3 | tr -s " " | tr "\n" ";" | cut -c1-220) It is used from the next start."
+        else
+          note "$NAME is already in the fastest formats for this processor: $(grep -E "^  [a-z0-9_]+ [0-9]+ us" "$LOG" | head -1 | tr -s " " | cut -c1-160)."
+        fi
+      else
+        note "Tuning $NAME failed: $(tail -1 "$LOG" | cut -c1-160)"
+      fi
+      date +%F > "$MARK"
+      # only clear the progress line if it is still this tuning job text: a
+      # later "Ready ..." line from the ready-watcher must survive
+      grep -qF "tuning $NAME for this processor" ~/.cache/corsia/progress 2>/dev/null && : > ~/.cache/corsia/progress || true
+    '
+}
+
+# The models in MODELS_DIR, numbered for `use`: one file each (split parts and the -cpu.gguf
+# copies the tuner writes are left out; a tuned copy is used on its own when it is there).
+model_files() {
+  find "$MODELS_DIR" -maxdepth 1 -name '*.gguf' ! -name '*-cpu.gguf' ! -name '*-0000?-of-0000?.gguf' -printf '%f\n' 2>/dev/null | sort
+}
+
+models() {
+  local i=0 f size need fits mark state running="" total
+  total="$(gib MemTotal)"
+  systemctl --user is-active --quiet "$UNIT" && running="$(cat "$CHOSEN" 2>/dev/null || true)"
+  echo "Models in $MODELS_DIR (switch with: corsia use NUMBER):"
+  while IFS= read -r f; do
+    i=$((i + 1))
+    size=$(( ($(stat -c %s "$MODELS_DIR/$f") + 1073741823) >> 30 ))
+    need=$(( size + 3 ))
+    if [ "$need" -le $(( total * 9 / 10 )) ]; then fits="fits in memory"; else fits="streams experts from the drive"; fi
+    mark="  "; state=""
+    if [ "$MODELS_DIR/$f" = "$running" ]; then mark="▸ "; state=", running"; fi
+    printf '%s%2d  %-62s %4d GiB  %s%s\n' "$mark" "$i" "$f" "$size" "$fits" "$state"
+  done < <(model_files)
+  [ "$i" -gt 0 ] || echo "  none (put .gguf files there, or set MODELS_DIR)"
+}
+
+# `use 3` or `use coder`: remember the model, stop the one running and start it
+use_model() {
+  local want="${1:-}" f="" n
+  [ -n "$want" ] || die "use NUMBER or part of a name (see: $0 models)"
+  if [[ "$want" =~ ^[0-9]+$ ]]; then
+    f="$(model_files | sed -n "${want}p")"
+  else
+    n="$(model_files | grep -ic -- "$want" || true)"
+    [ "$n" -le 1 ] || die "\"$want\" matches $n models; be more exact (see: $0 models)"
+    f="$(model_files | grep -i -m1 -- "$want" || true)"
+  fi
+  [ -n "$f" ] || die "no model \"$want\" (see: $0 models)"
+  mkdir -p "$(dirname "$CHOSEN")"
+  echo "$MODELS_DIR/$f" > "$CHOSEN"
+  echo "Switching to $f"
+  "$0" stop >/dev/null
+  MODEL="$MODELS_DIR/$f" exec "$0" start
+}
+
+# Start at login: a user unit that runs `start` when the desktop session begins (and `stop`
+# when it ends), with the chosen model and the saved settings. `autostart on|off|status`.
+autostart() {
+  case "${1:-status}" in
+    on)
+      mkdir -p "$(dirname "$AUTOSTART_UNIT")"
+      cat > "$AUTOSTART_UNIT" <<UNITEOF
+[Unit]
+Description=Corsia: the local model for coding assistants (chosen model, saved settings)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$HERE/local-agent.sh start
+ExecStop=$HERE/local-agent.sh stop
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target
+UNITEOF
+      systemctl --user daemon-reload
+      systemctl --user enable --quiet corsia.service
+      echo "Corsia starts at login with the chosen model."
+      ;;
+    off)
+      systemctl --user disable --quiet corsia.service 2>/dev/null || true
+      echo "Corsia no longer starts at login (start it with: corsia start)."
+      ;;
+    status)
+      if systemctl --user is-enabled --quiet corsia.service 2>/dev/null; then echo "on"; else echo "off"; fi
+      ;;
+    *) die "autostart on | off | status" ;;
+  esac
+}
+
+# `corsia` on the PATH (~/.local/bin, which Ubuntu adds at login once it exists)
+install_command() {
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$CORSIA_BIN" "$HOME/.local/bin/corsia"
+  # ~/.profile puts ~/.local/bin on the PATH for bash logins only, and only when the folder
+  # already existed; zsh never reads it. A marked block in each shell's own start file, once.
+  local rc
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [ -f "$rc" ] || continue
+    grep -q '# corsia: ~/.local/bin on the PATH' "$rc" && continue
+    printf '\n# corsia: ~/.local/bin on the PATH\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac\n' >> "$rc"
+  done
+  echo "The corsia command is in ~/.local/bin. New terminals find it; in one already open, run: exec \"\$SHELL\""
+}
+
+# After a start, watch in the background for the endpoint to answer, give the
+# optimizations a minute or two to take effect (the owner's rule), then say the model
+# is ready in the management page, via the model-status file. It runs as its
+# own transient unit, like auto_tune, so `start` returns at once and a stuck
+# watch can never hold a start up. SETTLE= seconds to wait after the endpoint
+# first answers (default 90). The watch window is not told: its "Now ..." line
+# reads the progress file, which this watcher leaves alone (it only reads it,
+# to let a prompt-warming job finish first).
+watch_ready() {
+  local name="$1" opt="$2" summary="$3"
+  systemd-run --user --unit "corsia-ready-$(date +%s)" --collect --quiet --expand-environment=no \
+    env PORT="$PORT" NAME="$name" OPT="$opt" SUMMARY="$summary" PROGRESS="$PROGRESS" STATUS_FILE="$MODEL_STATUS" SETTLE="${SETTLE:-90}" bash -c '
+      ready="$NAME is ready to receive instructions."
+      fail="$NAME did not become ready after 10 minutes. Check '"'"'corsia status'"'"' and the logs in ~/.cache/corsia/local."
+      set_status() {
+        tmp="$STATUS_FILE.tmp.$$"
+        MODEL="$NAME" OUT="$tmp" python3 -c "import json, os, time; json.dump({'"'"'state'"'"': os.environ['"'"'STATE'"'"'], '"'"'model'"'"': os.environ['"'"'MODEL'"'"'], '"'"'text'"'"': os.environ['"'"'TEXT'"'"'], '"'"'details'"'"': os.environ['"'"'DETAILS'"'"'], '"'"'updated'"'"': int(time.time())}, open(os.environ['"'"'OUT'"'"'], '"'"'w'"'"')); open(os.environ['"'"'OUT'"'"'], '"'"'a'"'"').write(chr(10))" && mv "$tmp" "$STATUS_FILE"
+      }
+      refresh() {
+        # keep the Optimizing state fresh without clobbering another switch'"'"'s
+        # status: only rewrite while the file still names this model as optimizing
+        if grep -qF "\"state\":\"optimizing\"" "$STATUS_FILE" 2>/dev/null && grep -qF "\"model\":\"$NAME\"" "$STATUS_FILE" 2>/dev/null; then STATE=optimizing TEXT="$OPT" DETAILS="$SUMMARY" set_status; fi
+      }
+      deadline=$(( $(date +%s) + 600 ))
+      until curl -sf "http://127.0.0.1:$PORT/api/agent" >/dev/null; do
+        sleep 5
+        refresh
+        [ "$(date +%s)" -ge "$deadline" ] && { STATE=failed TEXT="$fail" DETAILS="" set_status; exit 0; }
+      done
+      # settle: a minute or two for the optimizations to take effect
+      settle_end=$(( $(date +%s) + SETTLE ))
+      while [ "$(date +%s)" -lt "$settle_end" ]; do sleep 5; refresh; done
+      # let a prompt-warming job finish first: it clears the progress file when done
+      for _ in $(seq 12); do grep -qiF "warming" "$PROGRESS" 2>/dev/null || break; sleep 5; done
+      # final check, then announce
+      if curl -sf "http://127.0.0.1:$PORT/api/agent" >/dev/null; then
+        STATE=ready TEXT="$ready" DETAILS="" set_status
+      else
+        STATE=failed TEXT="$fail" DETAILS="" set_status
+      fi
+    ' || true
 }
 
 case "${1:-status}" in
+  models) models ;;
+  autostart) autostart "${2:-status}" ;;
+  install) install_command; autostart on ;;
+  restart) "$0" stop >/dev/null; exec "$0" start ;;
+  use) use_model "${2:-}" ;;
   start)
     if systemctl --user is-active --quiet "$UNIT"; then status; exit 0; fi
     [ -f "$MODEL" ] || die "no model at $MODEL"
@@ -167,16 +430,34 @@ case "${1:-status}" in
     for p in "$PORT" "$DAEMON_PORT" "$LLAMA_PORT"; do
       if ss -ltn "( sport = :$p )" | grep -q LISTEN; then die "port $p is taken; set PORT, DAEMON_PORT or LLAMA_PORT"; fi
     done
-    if [ "$CAP" = auto ]; then
-      CAP="$(auto_cap)"
-      if [ "$CAP" -lt "$(need_gib)" ]; then
-        echo "Only $(gib MemAvailable) GiB of memory is free: the cap is $CAP GiB and the model needs about $(need_gib) to sit in memory whole."
-        echo "The experts that do not fit stream from the drive, which is slower. Closing other programs first helps."
-      fi
+    case "$CAP" in
+      *%) CAP=$(( $(gib MemTotal) * ${CAP%\%} / 100 )) ;;
+      auto) CAP="$(auto_cap)" ;;
+    esac
+    if [ "$CAP" -lt "$(need_gib)" ]; then
+      echo "Only $(gib MemAvailable) GiB of memory is free: the cap is $CAP GiB and the model needs about $(need_gib) to sit in memory whole."
+      echo "The experts that do not fit stream from the drive, which is slower. Closing other programs first helps."
     fi
+    if [ "$DRAFTS" = auto ]; then
+      if [ "$CAP" -ge "$(need_gib)" ]; then DRAFTS=0; else DRAFTS=1; fi
+    fi
+    # Status for the management page: the model is being optimized now, and these
+    # are the optimizations this start actually applies: the tuned -cpu copy
+    # when there is one (picked above), the global settings from settings.env
+    # (CAP/CTX/THREADS/DRAFTS/THINK, CORSIA_REPACK passed to llama-server
+    # below), and the memory cap on the unit.
+    DISPLAY_NAME="$(basename "$BASE_MODEL" .gguf)"
+    if [ -f "${BASE_MODEL%.gguf}-cpu.gguf" ]; then TUNED="tuned copy"; else TUNED="original file (tuning in background)"; fi
+    if [ -n "${CORSIA_REPACK:-}" ]; then REPACK="repack on"; else REPACK="repack off"; fi
+    COOL_STR="$( [ "${CORSIA_COOL:-1}" = 0 ] && echo "cool off" || echo "cool on" )"
+    HEAD_STR=""; [ -n "${CORSIA_HEAD_PREVIEW:-}" ] && HEAD_STR=", head ${CORSIA_HEAD_PREVIEW}"
+    PROF_STR=""; [ -f "$MODEL_SETTINGS" ] && PROF_STR=" [per-model profile]"
+    OPT_SUMMARY="$TUNED, $REPACK, $COOL_STR, CAP ${CAP} GiB, CTX ${CTX}, ${THREADS:-auto} threads, drafts $([ "$DRAFTS" = 1 ] && echo on || echo off)${HEAD_STR}, $([ "$THINK" = 1 ] && echo think on || echo no-think)${PROF_STR}"
+    OPT_LINE="Optimizing $DISPLAY_NAME: applying saved optimizations ($OPT_SUMMARY)…"
+    set_model_status optimizing "$DISPLAY_NAME" "$OPT_LINE" "$OPT_SUMMARY" || true
     # the fork's own switches (CORSIA_...), when set by hand for a test, reach llama-server
     EXTRA=(CORSIA_LOCAL=1)
-    for v in CORSIA_COOL CORSIA_POLL_US CORSIA_BARRIER_SPIN CORSIA_ATTN_SKIP CORSIA_ATTN_STATS CORSIA_OP_PROFILE CORSIA_FIRST CORSIA_GQA_TILED; do
+    for v in CORSIA_COOL CORSIA_OP_PROFILE CORSIA_FIRST CORSIA_GQA_TILED CORSIA_Q8_SCORES CORSIA_HEAD_PREVIEW CORSIA_KV_FIRST CORSIA_REPACK; do
       if [ -n "${!v:-}" ]; then EXTRA+=("$v=${!v}"); fi
     done
     # a mount left behind by a killed run answers "Transport endpoint is not connected":
@@ -204,7 +485,12 @@ case "${1:-status}" in
           done
           kill $gp 2>/dev/null
         '
-      for _ in $(seq 120); do grep -q "^guard:" "$STATE/guard.log" 2>/dev/null && break; sleep 1; done
+      for _ in $(seq 300); do grep -q "^guard:" "$STATE/guard.log" 2>/dev/null && break; sleep 1; done
+      if ! grep -q "^guard:" "$STATE/guard.log" 2>/dev/null; then
+        # still measuring after 5 minutes: never load beside a guard that holds the memory
+        systemctl --user stop "$UNIT-guard" 2>/dev/null || true
+        echo "The memory guard took too long to measure and was stopped: loading without it."
+      fi
       if grep -q "^guard: holding" "$STATE/guard.log" 2>/dev/null; then
         GUARD_MIB="$(sed -n 's/^guard: holding \([0-9.]*\) GiB.*/\1/p' "$STATE/guard.log" | awk '{ print int($1 * 1024) }')"
         TIERS=4
@@ -216,10 +502,15 @@ case "${1:-status}" in
       env MODEL="$MODEL" MNT="$MNT" STATE="$STATE" KV="$KV" CTX="$CTX" PORT="$PORT" DAEMON_PORT="$DAEMON_PORT" \
           LLAMA_PORT="$LLAMA_PORT" CORSIA_BIN="$CORSIA_BIN" LLAMA_SERVER="$LLAMA_SERVER" \
           DRAFTS="$DRAFTS" PROJECT_DRAFTS="$PROJECT_DRAFTS" CORPUS="$CORPUS" THINK="$THINK" \
-          CORSIA_GUARD_MIB="$GUARD_MIB" CORSIA_WARM_TIERS="$TIERS" "${EXTRA[@]}" \
+          CORSIA_GUARD_MIB="$GUARD_MIB" CORSIA_WARM_TIERS="$TIERS" THREADS="$THREADS" "${EXTRA[@]}" \
       bash -c '
         rm -f "$STATE/serve.log"
-        "$CORSIA_BIN" serve "$MODEL" --mount "$MNT" --port "$DAEMON_PORT" --cache-mib 16 > "$STATE/serve.log" 2>&1 &
+        # the engine socket defaults to $XDG_RUNTIME_DIR/corsia/<model>.sock, which
+        # exceeds the 107-byte Unix socket limit for long model names (KAT-Coder);
+        # use a short fixed path instead (serve prints it and the script reads it back)
+        _sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/corsia/engine.sock"
+        mkdir -p "$(dirname "$_sock")"; rm -f "$_sock"
+        "$CORSIA_BIN" serve "$MODEL" --mount "$MNT" --port "$DAEMON_PORT" --cache-mib 16 --socket "$_sock" > "$STATE/serve.log" 2>&1 &
         until grep -qE "Press Ctrl\+C|corsia:" "$STATE/serve.log" 2>/dev/null; do sleep 0.5; done
         sock="$(sed -n "s/^  Engines that speak Corsia: \(.*\)  (hinted.*/\1/p" "$STATE/serve.log")"
         [ -n "$sock" ] || { echo "corsia serve did not start:"; cat "$STATE/serve.log"; exit 1; }
@@ -227,7 +518,11 @@ case "${1:-status}" in
         corpus_env=""; corpus_arg=(--corpus off)
         if [ "$PROJECT_DRAFTS" = 1 ]; then corpus_env="$CORPUS"; corpus_arg=(--corpus "$CORPUS"); fi
         think_arg=(--think off); [ "$THINK" = 1 ] && think_arg=(--think on)
-        CORSIA_SOCKET="$sock" CORSIA_DRAFT_CORPUS="$corpus_env" "$LLAMA_SERVER" -m "$MNT/$(basename "$MODEL")" --alias local "${spec[@]}" \
+        threads_arg=(); [ -n "$THREADS" ] && threads_arg=(-t "$THREADS")
+        # the model'"'"'s own name, so the chat page and /v1/models show it; with one model loaded
+        # llama-server answers whatever name a client sends, so assistants set to "local" still work
+        name="$(basename "$MODEL" .gguf)"; name="${name%-cpu}"
+        CORSIA_SOCKET="$sock" CORSIA_DRAFT_CORPUS="$corpus_env" "$LLAMA_SERVER" -m "$MNT/$(basename "$MODEL")" --alias "$name" "${spec[@]}" "${threads_arg[@]}" \
           -c "$CTX" -np 2 --kv-unified -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 -cram 0 \
           --slot-save-path "$KV" --jinja --no-warmup --port "$LLAMA_PORT" > "$STATE/llama-server.log" 2>&1 &
         until curl -sf "http://127.0.0.1:$LLAMA_PORT/health" >/dev/null; do sleep 2; done
@@ -235,6 +530,8 @@ case "${1:-status}" in
       '
     echo "Starting Corsia for coding assistants (${CAP} GiB cap, logs in $STATE)."
     echo "It is ready when '$0 status' says so: about a minute to load and fill the expert pool."
+    watch_ready "$DISPLAY_NAME" "$OPT_LINE" "$OPT_SUMMARY" || true
+    auto_tune
     ;;
   stop)
     systemctl --user stop "$UNIT-guard" 2>/dev/null || true
@@ -245,5 +542,5 @@ case "${1:-status}" in
   status) status ;;
   setup) setup ;;
   logs) tail -n 20 "$STATE/serve.log" "$STATE/llama-server.log" "$STATE/agent.log" 2>/dev/null ;;
-  *) die "usage: $0 setup | start | stop | status | logs" ;;
+  *) die "usage: $0 setup | install | models | use N | start | stop | restart | status | autostart on|off | logs" ;;
 esac

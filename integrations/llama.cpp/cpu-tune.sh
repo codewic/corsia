@@ -35,21 +35,64 @@ OUT="${2:-${MODEL%.gguf}-cpu.gguf}"
 [ -x "$B/llama-quantize" ] || die "no llama-quantize in $B"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
-echo "Timing each format's expert matmul on this CPU ($(lscpu | sed -n 's/^Model name: *//p'))..."
-systemd-run --user --scope --quiet -p MemoryMax=4G -p MemorySwapMax=0 \
-  "$B/test-backend-ops" perf -b CPU -o MUL_MAT_ID -p 'type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048' 2>&1 \
-  | sed -nE 's/.*MUL_MAT_ID\(type_a=([a-zA-Z0-9_]+),.* - +([0-9.]+) us\/run.*/\1 \2/p' > "$TMP/speed.txt"
+# The model's own expert shape: formats are timed at it, because which format is fastest
+# depends on the shape (Q4_K beat IQ4_XS 1.26x at 768 x 2048 and lost 15% in a model with
+# 640 x 2560 experts, 10 of 512 used).
+SHAPE="$(python3 -I - "$MODEL" <<'SHAPE_PY'
+import struct, sys
+f = open(sys.argv[1], "rb")
+rd = lambda fmt: struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+rs = lambda: f.read(rd("Q")).decode("utf-8", "replace")
+FMT = {0:"B",1:"b",2:"H",3:"h",4:"I",5:"i",6:"f",7:"?",10:"Q",11:"q",12:"d"}
+assert f.read(4) == b"GGUF"; rd("I"); nt = rd("Q"); nkv = rd("Q")
+def val(t):
+    if t == 8: return rs()
+    if t == 9:
+        et = rd("I"); n = rd("Q")
+        for _ in range(n): val(et)
+        return None
+    return rd(FMT[t])
+meta = {}
+for _ in range(nkv):
+    k = rs(); meta[k] = val(rd("I"))
+used = next((v for k, v in meta.items() if k.endswith(".expert_used_count")), None)
+for _ in range(nt):
+    name = rs(); nd = rd("I"); dims = [rd("Q") for _ in range(nd)]; rd("I"); rd("Q")
+    if name.endswith("ffn_gate_exps.weight") and nd == 3 and used:
+        print(f"{dims[2]},{used},{dims[1]},{dims[0]}"); break
+SHAPE_PY
+)"
+if [ -n "$SHAPE" ]; then
+  IFS=, read -r NM NU MM KK <<< "$SHAPE"
+  # the time depends on the experts used and their shape, not on how many exist: 64 keep the
+  # test inside its memory cap (all 512 of one model's were 839 M weights)
+  [ "$NM" -le 64 ] || NM=64
+  SHAPE="$NM,$NU,$MM,$KK"
+  FILTER="type_b=f32,n_mats=$NM,n_used=$NU,b=0,m=$MM,n=1,k=$KK"
+  echo "Timing each format's expert matmul on this CPU ($(lscpu | sed -n 's/^Model name: *//p')) at this model's shape: $NU of $NM experts, $MM x $KK..."
+else
+  FILTER='type_b=f32,n_mats=128,n_used=8,b=0,m=768,n=1,k=2048'
+  echo "Timing each format's expert matmul on this CPU ($(lscpu | sed -n 's/^Model name: *//p'))..."
+fi
+systemd-run --user --scope --quiet -p MemoryMax=4G -p MemorySwapMax=0 --setenv=CORSIA_PERF_MMID="$SHAPE" \
+  "$B/test-backend-ops" perf -b CPU -o MUL_MAT_ID -p "$FILTER" 2>&1 \
+  | sed -nE 's/.*MUL_MAT_ID\(type_a=([a-zA-Z0-9_]+),.* - +([0-9.]+) us\/run.*/\1 \2/p' | awk '!seen[$1]++' > "$TMP/speed.txt"
 [ -s "$TMP/speed.txt" ] || die "test-backend-ops gave no timings"
 
 rc=0
 python3 -I - "$MODEL" "$TMP/speed.txt" "$TMP/types.txt" "$MIN_GAIN" "$MAX_GROWTH" <<'EOF' || rc=$?
 import re, struct, sys
 model, speed_file, out_file, min_gain, max_growth = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), float(sys.argv[5])
-NAMES = {0:"f32",1:"f16",2:"q4_0",3:"q4_1",6:"q5_0",7:"q5_1",8:"q8_0",10:"q2_K",11:"q3_K",12:"q4_K",13:"q5_K",14:"q6_K",16:"iq2_xxs",17:"iq2_xs",18:"iq3_xxs",19:"iq1_s",20:"iq4_nl",21:"iq3_s",22:"iq2_s",23:"iq4_xs",29:"iq1_m",30:"bf16"}
+NAMES = {0:"f32",1:"f16",2:"q4_0",3:"q4_1",6:"q5_0",7:"q5_1",8:"q8_0",10:"q2_K",11:"q3_K",12:"q4_K",13:"q5_K",14:"q6_K",16:"iq2_xxs",17:"iq2_xs",18:"iq3_xxs",19:"iq1_s",20:"iq4_nl",21:"iq3_s",22:"iq2_s",23:"iq4_xs",29:"iq1_m",30:"bf16",39:"mxfp4"}
 BPW = {"q2_K":2.625,"q3_K":3.4375,"q4_K":4.5,"q5_K":5.5,"q6_K":6.5625,"q8_0":8.5,"q4_0":4.5,"q4_1":5.0,"q5_0":5.5,"q5_1":6.0,
-       "iq4_xs":4.25,"iq4_nl":4.5,"iq2_xs":2.3125,"iq2_xxs":2.0625,"iq2_s":2.5,"iq3_xxs":3.0625,"iq3_s":3.4375,"iq1_s":1.5625,"iq1_m":1.75}
+       "iq4_xs":4.25,"iq4_nl":4.5,"iq2_xs":2.3125,"iq2_xxs":2.0625,"iq2_s":2.5,"iq3_xxs":3.0625,"iq3_s":3.4375,"iq1_s":1.5625,"iq1_m":1.75,"mxfp4":4.25}
 # formats a tuned copy may use: plain block formats that need no importance matrix
-TARGETS = ["q4_K", "q5_K", "q6_K", "q8_0", "q4_0", "q3_K", "q2_K"]
+TARGETS = ["q4_K", "q5_K", "q6_K", "q8_0", "q4_0", "q5_0", "q3_K", "q2_K"]
+# K-quant blocks hold 256 weights a row; the others 32 (gpt-oss rows are 2,880 wide: no K-quants)
+BLOCK = {t: (256 if t.endswith("_K") else 32) for t in TARGETS}
+# MXFP4's 16 levels are uneven (0, 0.5, 1, 1.5, 2, 3, 4, 6 times a power of two): an even
+# 4-bit grid (Q4_0) loses detail at more bits a weight, so from it only 5 or 8 bits are allowed
+NOT_FROM = {"mxfp4": {"q4_0", "q4_K", "q3_K", "q2_K"}}
 us = {}
 for line in open(speed_file):
     t, v = line.split()
@@ -74,9 +117,11 @@ for _ in range(nt):
     if ty in ("f32", "f16", "bf16", "?") or nd < 2:
         continue
     new = ty
-    if ty in us and ty in BPW and dims[0] % 256 == 0:
+    if ty in us and ty in BPW:
         best = None
         for t in TARGETS:
+            if t in NOT_FROM.get(ty, ()) or dims[0] % BLOCK[t]:
+                continue
             if t in us and BPW[t] >= BPW[ty] and BPW[t] <= BPW[ty] * max_growth and us[ty] / us[t] >= min_gain:
                 if best is None or us[t] < us[best]:
                     best = t
