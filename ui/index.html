@@ -101,10 +101,12 @@ button, a.btn { font: inherit; color: inherit; }
 
 /* Content */
 main { max-width: 1240px; margin: 0 auto; padding: 16px 16px 48px; }
+#notice { position: sticky; top: 44px; z-index: 9; }
 .notice { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: var(--radius); background: var(--fill); margin-bottom: 16px; }
 .notice svg { width: 16px; height: 16px; flex: none; margin-top: 2px; }
 .notice.warn { background: var(--warn-fill); } .notice.warn svg { color: var(--warn); }
 .notice.bad { background: var(--bad-fill); } .notice.bad svg { color: var(--bad); }
+.notice.ok { background: var(--accent-fill); } .notice.ok svg { color: var(--accent); }
 .notice .act { margin-left: auto; }
 .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
 .panel { background: var(--surface); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }
@@ -411,7 +413,7 @@ const ICON = {
 const ROAD = '<svg class="art" viewBox="0 0 120 72" aria-hidden="true"><rect class="road" x="6" y="14" width="108" height="10" rx="5"/><rect class="road" x="6" y="48" width="108" height="10" rx="5"/><g class="drift"><rect class="lane" x="20" y="31" width="44" height="10" rx="5"/><path class="lit" d="M52 31h26l12 5-12 5H52a5 5 0 0 1 0-10z"/></g></svg>';
 
 const S = {
-  status: null, progress: null, models: null, switching: null, switchStart: 0, switchError: null,
+  status: null, progress: null, models: null, switching: null, switchStart: 0, switchError: null, modelStatus: null, modelStatusDismissed: 0,
   connected: false, speeds: [], lastReq: null, live: { id: 0, ask: "", think: "", text: "", end: "" }, drives: {},
 };
 if (/Mac/.test(navigator.platform || "")) $("kbd").textContent = "⌘K";
@@ -443,9 +445,19 @@ function renderHeader() {
 
 function renderNotice() {
   const n = $("notice");
-  if (S.switching) {
+  const ms = S.modelStatus;
+  const msAge = ms && ms.updated ? Math.round(Date.now() / 1000) - ms.updated : 1e9;
+  if (ms && ms.state === "optimizing" && S.connected) {
+    n.innerHTML = `<div class="notice warn">${ICON.warn}<div><b>Optimizing ${esc(short(ms.model || "the model"))}</b><br>${ms.details ? `Applying saved optimizations (${esc(ms.details)})` : esc(ms.text || "")} <span class="num">${Math.max(0, msAge)} s</span></div></div>`;
+  } else if (S.switching) {
     const secs = Math.round((Date.now() - S.switchStart) / 1000);
     n.innerHTML = S.restarting ? `<div class="notice warn">${ICON.warn}<div><b>Restarting Corsia</b><br>${esc(short(S.switching))} is starting again with the saved settings (about a minute). This page reconnects on its own. <span class="num">${secs} s</span></div></div>` : `<div class="notice warn">${ICON.warn}<div><b>Switching to ${esc(short(S.switching))}</b><br>The previous model has stopped and this one is loading: about a minute, longer for a model that streams from the drive. This page reconnects on its own. <span class="num">${secs} s</span></div></div>`;
+  } else if (ms && ms.state === "ready" && S.connected && msAge < 300 && S.modelStatusDismissed !== ms.updated) {
+    n.innerHTML = `<div class="notice ok">${ICON.ok}<div><b>${esc(ms.text || "Ready")}</b></div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
+    $("dismiss").onclick = () => { S.modelStatusDismissed = ms.updated; renderNotice(); };
+  } else if (ms && ms.state === "failed" && S.connected && S.modelStatusDismissed !== ms.updated) {
+    n.innerHTML = `<div class="notice bad">${ICON.bad}<div><b>The model did not become ready</b><br>${esc(ms.text || "")}</div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
+    $("dismiss").onclick = () => { S.modelStatusDismissed = ms.updated; renderNotice(); };
   } else if (S.switchError) {
     n.innerHTML = `<div class="notice bad">${ICON.bad}<div><b>The switch did not happen</b><br>${esc(S.switchError)}</div><button class="btn act" type="button" id="dismiss">Dismiss</button></div>`;
     $("dismiss").onclick = () => { S.switchError = null; renderNotice(); };
@@ -655,7 +667,7 @@ function connect() {
   es.addEventListener("status", (e) => {
     const st = JSON.parse(e.data);
     const changed = !S.status || S.status.model.name !== st.model.name || !S.connected;
-    S.status = st; S.progress = st.progress; S.connected = true;
+    S.status = st; S.progress = st.progress; S.modelStatus = st.model_status || null; S.connected = true;
     for (const [d, r] of Object.entries(st.rate_mb_s || {})) { (S.drives[d] ||= []).push(r); if (S.drives[d].length > 120) S.drives[d].shift(); }
     if (S.switching && st.model.name.replace("-cpu.gguf", ".gguf") === S.switching && (!S.restarting || st.uptime_s * 1000 < Date.now() - S.switchStart)) {
       toast(S.restarting ? "Corsia restarted with the saved settings" : `${short(S.switching)} is running`);

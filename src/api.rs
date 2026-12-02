@@ -10,6 +10,10 @@
 //!   page open in a browser cannot write notes.
 //! - Every `status` event also carries `progress`: the job running now and how far along it
 //!   is, read from `~/.cache/corsia/progress` (see `progress_json`), or null.
+//! - Every `status` event also carries `model_status`: the model-switch status
+//!   local-agent.sh writes to `~/.cache/corsia/model-status.json` (see
+//!   `model_status_json`), or null. The management page shows it live; the
+//!   watch window never reads it.
 //!
 //! Listens on 127.0.0.1 only and checks the Host header, so a web page elsewhere cannot
 //! reach it through DNS rebinding.
@@ -63,6 +67,41 @@ fn progress_json() -> String {
         _ => ("null".into(), line.as_str()),
     };
     format!("{{\"text\":{},\"pct\":{pct},\"age_s\":{age}}}", crate::js(rest))
+}
+
+/// The model-switch status local-agent.sh writes to
+/// `~/.cache/corsia/model-status.json`: {"state":"optimizing"|"ready"|"failed",
+/// "model":..,"text":..,"details":..,"updated":..}. A file, not daemon memory,
+/// because a switch restarts the daemon. The watch window never reads it; the
+/// management page shows it live. Returns the file's JSON as-is, or null when
+/// it is missing, malformed or half-written (the writer moves a tmp file into
+/// place, so a torn read is not expected, but a bad file must never break the
+/// status stream).
+fn model_status_json() -> String {
+    let Some(path) = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/corsia/model-status.json")) else {
+        return "null".into();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return "null".into();
+    };
+    let text = text.trim();
+    if text.len() > 2048 || !text.starts_with('{') || !text.ends_with('}') {
+        return "null".into();
+    }
+    // The writer (local-agent.sh set_status) uses Python json.dump, which
+    // separates keys with ": " -- so the file reads {"state": "optimizing", ...}.
+    // Match both the spaced and the compact spelling: the compact-only check
+    // used to reject every real status file, so the page never showed a banner.
+    if !(text.contains("\"state\":\"optimizing\"")
+        || text.contains("\"state\": \"optimizing\"")
+        || text.contains("\"state\":\"ready\"")
+        || text.contains("\"state\": \"ready\"")
+        || text.contains("\"state\":\"failed\"")
+        || text.contains("\"state\": \"failed\""))
+    {
+        return "null".into();
+    }
+    text.to_string()
 }
 
 /// Appends a note with the local time in front; keeps the file to its last 200 lines.
@@ -165,6 +204,7 @@ fn handle(mut stream: TcpStream, engine: &Engine, port: u16) -> io::Result<()> {
     match path.split('?').next().unwrap_or("") {
         "/api/status" => respond(&mut stream, 200, "application/json", &engine.status_json()),
         "/api/notes" => respond(&mut stream, 200, "application/json", &notes_json()),
+        "/api/model-status" => respond(&mut stream, 200, "application/json", &model_status_json()),
         "/api/events" => events(&mut stream, engine),
         "/api/models" => respond(&mut stream, 200, "application/json", &models_json(engine)),
         "/api/settings" => respond(&mut stream, 200, "application/json", &settings_json()),
@@ -429,7 +469,7 @@ fn events(stream: &mut TcpStream, engine: &Engine) -> io::Result<()> {
         // Splice the live rates into the status object.
         let load1 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next().map(str::to_string)).unwrap_or_else(|| "0".into());
         let machine = format!("{{\"mem_total_mib\":{},\"mem_avail_mib\":{},\"load1\":{load1}}}", meminfo_mib("MemTotal:"), meminfo_mib("MemAvailable:"));
-        let body = format!("{},\"rate_mb_s\":{{{}}},\"notes\":{},\"progress\":{},\"machine\":{machine}}}", &status[..status.len() - 1], rates.join(","), notes_json(), progress_json());
+        let body = format!("{},\"rate_mb_s\":{{{}}},\"notes\":{},\"progress\":{},\"model_status\":{},\"machine\":{machine}}}", &status[..status.len() - 1], rates.join(","), notes_json(), progress_json(), model_status_json());
         write!(stream, "event: status\ndata: {body}\n\n")?;
         stream.flush()?;
     }
